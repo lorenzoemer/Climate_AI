@@ -475,27 +475,199 @@ export_models(maturity_models, "tableA6_maturity", stack_labels,
 rm(maturity_models)
 
 # TABLE A7
-single_models <- list("Value standardized" = fit_single(d5, "y0", "A7_value_std"),
+single_models <- list(
+  "Value standardized" = fit_single(d5, "y0", "A7_value_std"),
   "Citations standardized" = fit_single(d5, "y1", "A7_cites_std"),
   "Value raw log" = fit_single(d5, "ln_xi_real", "A7_value_raw"),
-  "Citations raw log" = fit_single(d5, "cites_raw", "A7_cites_raw"))
+  "Citations raw log" = fit_single(d5, "cites_raw", "A7_cites_raw")
+)
+
 if (RUN_FULL_CPC) {
   dd <- prepare("ln_cites_5y", 5L, FALSE)
-  single_models[["Value Full CPC raw log"]] <- fit_single(dd, "ln_xi_real", "A7_full_value")
-  single_models[["Citations Full CPC raw log"]] <- fit_single(dd, "cites_raw", "A7_full_cites")
+  single_models[["Value Full CPC raw log"]] <-
+    fit_single(dd, "ln_xi_real", "A7_full_value")
+  single_models[["Citations Full CPC raw log"]] <-
+    fit_single(dd, "cites_raw", "A7_full_cites")
 }
+
 dd <- prepare("ln_cites_3y", 3L)
-single_models[["Citations 3y raw log"]] <- fit_single(dd, "cites_raw", "A7_cites3")
+single_models[["Citations 3y raw log"]] <-
+  fit_single(dd, "cites_raw", "A7_cites3")
+
 if (length(matched_ids)) {
   dd <- prepare("ln_cites_5y", 5L, ids = matched_ids, label = "matched5")
-  single_models[["Matched value raw log"]] <- fit_single(dd, "ln_xi_real", "A7_match_value")
-  single_models[["Matched citations raw log"]] <- fit_single(dd, "cites_raw", "A7_match_cites")
+  single_models[["Matched value raw log"]] <-
+    fit_single(dd, "ln_xi_real", "A7_match_value")
+  single_models[["Matched citations raw log"]] <-
+    fit_single(dd, "cites_raw", "A7_match_cites")
 }
-decomposition <- extract(single_models[["Citations standardized"]], "mat:AI_bin")$estimate - extract(single_models[["Value standardized"]], "mat:AI_bin")$estimate
-write_csv(data.frame(stacked = extract(main_model, "mat:AI_bin:out")$estimate, separate_difference = decomposition), "separate_outcome_equivalence.csv")
-if (abs(decomposition - extract(main_model, "mat:AI_bin:out")$estimate) > 1e-6) stop("Separate standardized outcomes do not reproduce the stacked coefficient.")
-export_models(single_models, "tableA7_separate_outcomes", single_labels,
-  "Separate outcome regressions with topic and grant-year fixed effects and ABCD controls. Only the standardized baseline columns exactly decompose the stacked estimate. Raw-log columns use the supplied log outcomes without winsorization.")
+
+decomposition <-
+  extract(single_models[["Citations standardized"]], "mat:AI_bin")$estimate -
+  extract(single_models[["Value standardized"]], "mat:AI_bin")$estimate
+
+stacked_estimate <- extract(main_model, "mat:AI_bin:out")$estimate
+
+write_csv(
+  data.frame(stacked = stacked_estimate, separate_difference = decomposition),
+  "separate_outcome_equivalence.csv"
+)
+
+if (abs(decomposition - stacked_estimate) > 1e-6) {
+  stop("Separate standardized outcomes do not reproduce the stacked coefficient.")
+}
+
+export_models(
+  single_models,
+  "tableA7_separate_outcomes",
+  single_labels,
+  paste(
+    "Separate outcome regressions with topic and grant-year fixed effects",
+    "and ABCD controls. Only the standardized baseline columns exactly",
+    "decompose the stacked estimate. Raw-log columns use the supplied",
+    "log outcomes without winsorization."
+  )
+)
+
+# AI premium
+mean_mat <- mean(d5$mat)
+
+ai_premium <- function(model, outcome, mean_maturity, sample_n) {
+  if (model$n != sample_n) {
+    stop("AI premium model does not use the full baseline sample: ", outcome)
+  }
+  
+  terms <- canon(c("AI_bin", "mat:AI_bin"))
+  weights <- c(1, mean_maturity)
+  coefficients <- vapply(
+    terms,
+    function(term) extract(model, term)$estimate,
+    numeric(1)
+  )
+  
+  estimate <- sum(weights * coefficients)
+  V <- model$V[terms, terms, drop = FALSE]
+  se <- sqrt(drop(crossprod(weights, V %*% weights)))
+  half_width <- qt(0.975, df = model$df) * se
+  
+  data.frame(
+    outcome = outcome,
+    patents = model$n,
+    mean_maturity = mean_maturity,
+    log_difference = estimate,
+    std_error_log = se,
+    premium_pct = 100 * expm1(estimate),
+    ci_low_pct = 100 * expm1(estimate - half_width),
+    ci_high_pct = 100 * expm1(estimate + half_width)
+  )
+}
+
+premium_results <- rbind(
+  ai_premium(
+    single_models[["Value raw log"]], "private_value",
+    mean_maturity = mean_mat, sample_n = nrow(d5)
+  ),
+  ai_premium(
+    single_models[["Citations raw log"]], "five_year_citations",
+    mean_maturity = mean_mat, sample_n = nrow(d5)
+  )
+)
+
+write_csv(premium_results, "ai_premium.csv")
+print(premium_results, row.names = FALSE)
+
+maturity_by_ai <- split(d5$mat, d5$AI_bin)
+
+bounds <- vapply(
+  maturity_by_ai,
+  function(x) quantile(x, c(0.025, 0.975), names = FALSE),
+  numeric(2)
+)
+
+lower <- max(bounds[1, ])
+upper <- min(bounds[2, ])
+
+if (lower >= upper) {
+  stop("No overlap in the central maturity ranges of AI and non-AI patents.")
+}
+
+maturity_grid <- seq(lower, upper, length.out = 200L)
+
+premium_curve <- function(model, panel, maturity) {
+  terms <- canon(c("AI_bin", "mat:AI_bin"))
+  coefficients <- vapply(
+    terms,
+    function(term) extract(model, term)$estimate,
+    numeric(1)
+  )
+  V <- model$V[terms, terms, drop = FALSE]
+  
+  L <- cbind(1, maturity)
+  estimate <- drop(L %*% coefficients)
+  se <- sqrt(rowSums((L %*% V) * L))
+  critical <- qt(0.975, df = model$df)
+  
+  data.frame(
+    panel = panel,
+    maturity = maturity,
+    estimate = estimate,
+    ci_low = estimate - critical * se,
+    ci_high = estimate + critical * se
+  )
+}
+
+panel_names <- c("Private value", "Technological impact")
+
+premium_models <- list(
+  single_models[["Value raw log"]],
+  single_models[["Citations raw log"]]
+)
+
+make_curves <- function(maturity) {
+  curves <- do.call(rbind, Map(
+    function(model, panel) premium_curve(model, panel, maturity),
+    premium_models, panel_names
+  ))
+  curves$panel <- factor(curves$panel, levels = panel_names)
+  curves
+}
+
+curve_data <- make_curves(maturity_grid)
+
+premium_plot <- ggplot2::ggplot(
+  curve_data, ggplot2::aes(x = maturity, y = estimate)
+) +
+  ggplot2::geom_hline(yintercept = 0, colour = "grey45") +
+  ggplot2::geom_ribbon(
+    ggplot2::aes(ymin = ci_low, ymax = ci_high),
+    fill = "#5B2A86", alpha = 0.18
+  ) +
+  ggplot2::geom_line(colour = "#5B2A86", linewidth = 0.85) +
+  ggplot2::facet_wrap(~ panel, nrow = 1) +
+  ggplot2::labs(
+    x = "Technological maturity",
+    y = "Adjusted AI/non-AI difference (log points)"
+  ) +
+  ggplot2::theme_classic(base_size = 11)
+
+if (mean_mat >= lower && mean_mat <= upper) {
+  premium_plot <- premium_plot +
+    ggplot2::geom_vline(
+      xintercept = mean_mat, linetype = "dashed", colour = "grey45"
+    ) +
+    ggplot2::geom_point(
+      data = make_curves(mean_mat), colour = "#5B2A86", size = 2.2
+    )
+}
+
+write_csv(curve_data, "ai_premium_by_maturity.csv")
+ggplot2::ggsave(
+  filename = file.path(OUT_DIR, "ai_premium_by_maturity.pdf"),
+  plot = premium_plot,
+  width = 8, height = 3.8, units = "in"
+)
+print(premium_plot)
+
 rm(single_models, dd)
 
 # TABLE A8
